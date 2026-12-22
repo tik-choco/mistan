@@ -14,6 +14,11 @@ use crate::types::ToolMode;
 #[path = "llm_text.rs"]
 pub mod text;
 
+/// A larger prompt than the model accepts is noticed from its error, so this
+/// only has to suit common models.
+pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
+const MIN_CONTEXT_WINDOW: usize = 4096;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
@@ -82,8 +87,11 @@ pub struct Config {
     /// Timeout for foreground recipes and shell commands run by the agent
     /// (user `!` commands have none; Esc cancels them).
     pub command_timeout_secs: u64,
-    /// Max model round-trips per user message.
-    pub max_steps: usize,
+    /// Max model round-trips per user message; `None` means no limit.
+    pub max_steps: Option<usize>,
+    /// Context window of the model in tokens. Older messages are summarized
+    /// before the conversation outgrows it.
+    pub context_window: usize,
     /// Run mutating mistl commands without asking.
     pub auto_approve: bool,
     /// Where `/settings` saves changes (the `--config` file or the default path).
@@ -108,7 +116,8 @@ impl Default for Config {
             mistl_timeout_secs: 60,
             just_bin: "just".into(),
             command_timeout_secs: 600,
-            max_steps: 12,
+            max_steps: None,
+            context_window: DEFAULT_CONTEXT_WINDOW,
             auto_approve: false,
             config_path: None,
         }
@@ -135,6 +144,7 @@ struct FileConfig {
     just_bin: Option<String>,
     command_timeout_secs: Option<u64>,
     max_steps: Option<usize>,
+    context_window: Option<usize>,
     auto_approve: Option<bool>,
 }
 
@@ -148,6 +158,8 @@ pub struct Overrides {
     pub mistl_bin: Option<String>,
     pub mistl_instance: Option<String>,
     pub auto_approve: bool,
+    pub max_steps: Option<usize>,
+    pub context_window: Option<usize>,
 }
 
 pub fn default_path() -> Option<PathBuf> {
@@ -214,6 +226,15 @@ pub fn load(explicit: Option<&Path>, ov: Overrides) -> Result<Config> {
         cfg.mistl_instance = Some(v);
     }
     cfg.auto_approve |= ov.auto_approve;
+    if let Some(v) = ov.max_steps {
+        cfg.max_steps = Some(v).filter(|n| *n > 0);
+    }
+    if let Some(v) = ov.context_window {
+        cfg.context_window = v;
+    }
+    if cfg.context_window < MIN_CONTEXT_WINDOW {
+        bail!("context_window must be at least {MIN_CONTEXT_WINDOW} tokens");
+    }
 
     select_backend(&mut cfg, file_backend, tool_mode)?;
     cfg.capture_selection();
@@ -260,9 +281,11 @@ fn apply_file(cfg: &mut Config, f: FileConfig) {
         mistl_timeout_secs,
         just_bin,
         command_timeout_secs,
-        max_steps,
+        context_window,
         auto_approve
     );
+    // 0 also means no limit.
+    cfg.max_steps = f.max_steps.filter(|n| *n > 0);
     if f.base_url.is_some() {
         cfg.base_url = f.base_url;
     }
@@ -714,6 +737,34 @@ mod tests {
                 assert_eq!(cfg.tool_mode, mode);
             }
         }
+    }
+
+    #[test]
+    fn step_limit_is_optional_and_context_window_is_checked() {
+        let dir = std::env::temp_dir().join(format!("mistan-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let load_with = |text: &str, ov: Overrides| {
+            std::fs::write(&path, format!("backend = \"mistl\"\n{text}")).unwrap();
+            load(Some(&path), ov).map(|cfg| (cfg.max_steps, cfg.context_window))
+        };
+        let none = Overrides::default;
+        assert_eq!(
+            load_with("", none()).unwrap(),
+            (None, DEFAULT_CONTEXT_WINDOW)
+        );
+        assert_eq!(
+            load_with("max_steps = 5\ncontext_window = 8192\n", none()).unwrap(),
+            (Some(5), 8192)
+        );
+        assert_eq!(load_with("max_steps = 0\n", none()).unwrap().0, None);
+        let unlimited = Overrides {
+            max_steps: Some(0),
+            ..none()
+        };
+        assert_eq!(load_with("max_steps = 5\n", unlimited).unwrap().0, None);
+        assert!(load_with("context_window = 100\n", none()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

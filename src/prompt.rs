@@ -5,6 +5,9 @@ use serde_json::json;
 use crate::mistl::{TOOL_HELP, TOOL_MISTL, split_args};
 use crate::types::{FunctionCall, ToolCall, ToolMode, ToolOutput};
 
+/// First line of the message that returns prompt-mode tool results.
+pub const RESULTS_HEADER: &str = "[tool results]";
+
 pub fn system_prompt(mode: ToolMode, mistl_ready: bool, catalog: &str, workspace: &str) -> String {
     let mut s = String::from(
         "You are mistan, a terminal assistant for the user's workspace and the tik-choco ecosystem.\n\
@@ -15,7 +18,9 @@ Rules:\n\
 - State-changing commands need the user's approval and may be declined; respect a refusal and do not retry the same command.\n\
 - Never invent command output; base answers on actual results.\n\
 - Keep answers short. Many commands print JSON; summarize it for humans instead of pasting it.\n\
-- Never print or request secrets. Use a passphrase only if the user provides it.\n",
+- Never print or request secrets. Use a passphrase only if the user provides it.\n\
+- There is no fixed limit on tool calls. For multi-step work, keep going until the request is done and checked, then report.\n\
+- Your turn ends with your reply and nothing runs for you afterwards: never promise to check back or report later.\n",
     );
     if mistl_ready {
         s.push_str("\nMistl: operate the local P2P node with `mistl` (args array, no leading mistl) and `mistl_help` (command path). Use help before guessing unfamiliar syntax.\nCommand overview (`mistl --help`):\n");
@@ -29,8 +34,9 @@ Rules:\n\
     s.push_str(workspace.trim());
     s.push_str("\nUse the justfile to learn how the project builds and runs; prefer its recipes over raw commands.\n\
 Use list_dir, find_files, and read_file to locate build outputs; find_files needs include_ignored: true for ignored directories such as target/.\n\
-Tools: just(recipe, args, background), list_dir(path?), find_files(glob, include_ignored), grep(pattern, path?, glob?, case_insensitive), read_file(path, offset?, limit?), shell(command, background), process_list(), process_output(id, tail_bytes?), process_stop(id). File paths stay within the workspace.\n\
-Run long-lived programs (servers, GUI/TUI apps) with background: true; inspect with process_output and stop with process_stop. stdin is null, so interactive programs may exit or misbehave.\n");
+Tools: just(recipe, args, background), list_dir(path?), find_files(glob, include_ignored), grep(pattern, path?, glob?, case_insensitive), read_file(path, offset?, limit?), edit_file(path, old_string, new_string, replace_all), write_file(path, content), shell(command, background), process_list(), process_output(id, tail_bytes?, wait_secs?), process_stop(id). File paths stay within the workspace.\n\
+Change files with edit_file (read the file first; old_string must match exactly, without the line numbers) and use write_file for new files; prefer both over shell redirection.\n\
+Run long-lived programs (servers, GUI/TUI apps) with background: true; inspect with process_output (wait_secs waits for the process to end) and stop with process_stop. stdin is null, so interactive programs may exit or misbehave.\n");
     match mode {
         ToolMode::Native => {
             s.push_str("\nUse the provided native tools when a tool is needed.\n");
@@ -181,7 +187,7 @@ fn json_call(body: &str) -> (String, String) {
 /// Build the user-role message that feeds prompt-mode results back. Each entry
 /// is `(title, output)`.
 pub fn format_prompt_results(results: &[(String, ToolOutput)]) -> String {
-    let mut s = String::from("[tool results]\n");
+    let mut s = format!("{RESULTS_HEADER}\n");
     for (title, out) in results {
         s.push_str("$ ");
         s.push_str(title);

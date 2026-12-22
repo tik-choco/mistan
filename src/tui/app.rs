@@ -24,9 +24,10 @@ pub const EFFORTS: [&str; 7] = [
 
 /// Slash commands offered as completions, in display order. Bare commands
 /// come before their argument forms so an exact match is selected first.
-const COMMANDS: [(&str, &str); 12] = [
+const COMMANDS: [(&str, &str); 13] = [
     ("/help", "show keys and commands"),
     ("/clear", "clear the conversation"),
+    ("/compact", "summarize older messages to free context"),
     ("/just", "list workspace recipes"),
     ("/model", "choose a model"),
     ("/models", "choose a model"),
@@ -388,6 +389,8 @@ pub struct App {
     pub tick: u64,
     pub quit: bool,
     pub events_closed: bool,
+    /// Estimated context use and window, in tokens.
+    pub context: Option<(usize, usize)>,
     pub hint: Option<(String, u64)>,
     history: Vec<String>,
     hist_idx: Option<usize>,
@@ -417,6 +420,7 @@ Keys:
 Commands:
   /help            this help
   /clear           clear conversation
+  /compact [focus] summarize the conversation to free context (also done automatically)
   /just            list workspace recipes and the justfile path
   /model [id]      choose or switch model (/models also opens the picker)
   /effort [level]  choose or set reasoning effort (default omits the field)
@@ -459,6 +463,7 @@ impl App {
             tick: 0,
             quit: false,
             events_closed: false,
+            context: None,
             hint: None,
             history: Vec::new(),
             hist_idx: None,
@@ -597,6 +602,7 @@ impl App {
                     }
                 }
             }
+            AgentEvent::Context { used, window } => self.context = Some((used, window)),
             AgentEvent::Info(m) => self.entries.push(Entry::Info(m)),
             AgentEvent::ToolModeChanged(mode) => {
                 self.tool_mode = mode;
@@ -612,6 +618,7 @@ impl App {
                 self.tool_mode = settings.tool_mode;
                 self.reasoning_effort = settings.reasoning_effort.clone();
                 self.settings = settings;
+                self.context = None;
                 self.models.clear();
             }
             AgentEvent::MistlAvailable(found) => self.mistl_found = found,
@@ -1298,8 +1305,18 @@ impl App {
                     return;
                 }
                 self.entries.clear();
+                self.context = None;
                 self.scroll_top = None;
                 self.effects.push(Effect::Command(UserCommand::Clear));
+            }
+            "compact" => {
+                if self.busy || self.fetching {
+                    self.set_hint("Cannot /compact while a turn is running (Esc to cancel).");
+                    return;
+                }
+                self.busy = true;
+                self.effects
+                    .push(Effect::Command(UserCommand::Compact(arg.into())));
             }
             "model" if !arg.is_empty() => self.set_model(arg.into()),
             "model" | "models" => self.request_models(None, Some(PickerTarget::Model)),
@@ -1372,6 +1389,26 @@ mod tests {
             KeyModifiers::CONTROL,
             KeyEventKind::Press,
         ));
+    }
+
+    #[test]
+    fn compact_command_owns_the_turn_and_clear_resets_context() {
+        let mut app = App::new(&info());
+        app.on_agent_event(AgentEvent::Context {
+            used: 50,
+            window: 100,
+        });
+        command(&mut app, "/compact the file paths");
+        assert!(app.busy);
+        assert!(
+            matches!(app.take_effects().as_slice(), [Effect::Command(UserCommand::Compact(f))] if f == "the file paths")
+        );
+        command(&mut app, "/compact");
+        assert!(app.take_effects().is_empty());
+        app.on_agent_event(AgentEvent::TurnDone);
+        assert_eq!(app.context, Some((50, 100)));
+        command(&mut app, "/clear");
+        assert!(app.context.is_none());
     }
 
     #[test]

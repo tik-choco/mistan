@@ -243,6 +243,17 @@ impl ProcessManager {
             .join("\n")
     }
 
+    /// Wait until the process ends, at most `limit`.
+    pub async fn wait(&self, id: u32, limit: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + limit;
+        while matches!(lock(&self.inner).get(id)?.status, Status::Running)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
     /// Status line plus the last `tail_bytes` of the log (default 4 KiB).
     pub fn output(&self, id: u32, tail_bytes: Option<usize>) -> Result<String> {
         let inner = lock(&self.inner);
@@ -1191,6 +1202,32 @@ mod tests {
         assert!(manager.stop(99).await.is_err());
         manager.stop_all();
         assert!(manager.output(id2, None).unwrap().contains("killed"));
+    }
+
+    #[tokio::test]
+    async fn wait_ends_with_the_process_or_the_limit() {
+        let manager = ProcessManager::new();
+        let quick = manager
+            .start(spec("exit 0", "exit 0"), "quick".into())
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            manager.wait(quick, Duration::from_secs(60)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(manager.output(quick, None).unwrap().contains("exited (0)"));
+        let slow = manager
+            .start(spec("Start-Sleep -Seconds 30", "sleep 30"), "slow".into())
+            .unwrap();
+        manager
+            .wait(slow, Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert!(manager.output(slow, None).unwrap().contains("running"));
+        manager.stop_all();
+        assert!(manager.wait(99, Duration::ZERO).await.is_err());
     }
 
     #[tokio::test]

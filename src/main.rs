@@ -51,6 +51,14 @@ struct Cli {
     /// Run state-changing tools without asking
     #[arg(long, short = 'y')]
     yes: bool,
+    /// Stop a turn after this many model calls (default: no limit; 0 also
+    /// removes a limit set in the config file)
+    #[arg(long, value_name = "N")]
+    max_steps: Option<usize>,
+    /// Context window of the model in tokens; older messages are summarized
+    /// before it fills up (default: 128000)
+    #[arg(long, value_name = "TOKENS")]
+    context_window: Option<usize>,
     /// Non-interactive: answer one prompt on stdout and exit (no TUI).
     /// State-changing commands are refused unless --yes is given.
     #[arg(long, short = 'p')]
@@ -87,6 +95,8 @@ async fn main() -> Result<()> {
             mistl_bin: cli.mistl,
             mistl_instance: cli.instance,
             auto_approve: cli.yes,
+            max_steps: cli.max_steps,
+            context_window: cli.context_window,
         },
     )?;
 
@@ -182,6 +192,7 @@ async fn headless(cfg: config::Config, ws: workspace::Workspace, prompt: String)
                 failed = true;
             }
             AgentEvent::Models { .. }
+            | AgentEvent::Context { .. }
             | AgentEvent::SettingsApplied(_)
             | AgentEvent::MistlAvailable(_) => {}
             AgentEvent::TurnDone => break,

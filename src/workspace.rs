@@ -29,6 +29,12 @@ const DUMP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cap on the justfile text embedded in the system prompt.
 pub const MAX_JUSTFILE_PROMPT_BYTES: usize = 8 * 1024;
 
+/// Cap on project instructions embedded in the system prompt.
+const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
+
+/// Largest file `edit_file` changes.
+const MAX_EDIT_BYTES: u64 = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamKind {
     /// `name` or `name="default"`
@@ -155,6 +161,11 @@ impl Workspace {
     /// recipe list with params/docs, and the (capped) justfile text.
     pub fn prompt_section(&self) -> String {
         let mut text = format!("## Workspace\nRoot: {}\n", display_path(&self.root));
+        for (path, instructions) in self.instructions() {
+            text.push_str(&format!(
+                "\nProject instructions from {path}. Follow them for work in this workspace; the user's messages and the rules above take precedence.\n<project_instructions>\n{instructions}\n</project_instructions>\n\n"
+            ));
+        }
         let Some(justfile) = &self.justfile else {
             text.push_str("No justfile found in the workspace or its ancestors.\n");
             return text;
@@ -192,6 +203,52 @@ impl Workspace {
         );
         text.push_str(&format!("\n{fence}just\n{}\n{fence}\n", justfile.source));
         text
+    }
+
+    /// Project instructions for agents, outermost first: `AGENTS.md` (or
+    /// `CLAUDE.md` without one) in each directory from the Git root, or only
+    /// the workspace root outside a repository. Links leaving it are skipped.
+    pub fn instructions(&self) -> Vec<(String, String)> {
+        let top = self
+            .root
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .unwrap_or(&self.root);
+        let mut directories: Vec<_> = self
+            .root
+            .ancestors()
+            .take_while(|dir| dir.starts_with(top))
+            .collect();
+        directories.reverse();
+        let mut left = MAX_INSTRUCTIONS_BYTES;
+        let mut found = Vec::new();
+        for directory in directories {
+            for name in ["AGENTS.md", "CLAUDE.md"] {
+                let path = directory.join(name);
+                if !is_confined_file(top, &path) {
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                let read = File::open(&path)
+                    .and_then(|file| file.take(left as u64 + 1).read_to_end(&mut bytes));
+                if read.is_err() {
+                    continue;
+                }
+                let cut = bytes.len() > left;
+                bytes.truncate(left);
+                left -= bytes.len();
+                let mut text = String::from_utf8_lossy(&bytes).trim().to_string();
+                if text.is_empty() && !cut {
+                    continue;
+                }
+                if cut {
+                    text.push_str("\n… [cut; use read_file for the rest]");
+                }
+                found.push((relative_path(top, &path), text));
+                break;
+            }
+        }
+        found
     }
 
     /// Whether `name` is a public recipe of the loaded justfile.
@@ -697,6 +754,107 @@ pub fn read_file(
     Ok(capped(&text, MAX_OUTPUT_BYTES))
 }
 
+/// Replace exact text in a UTF-8 file. The text must be unique unless
+/// `replace_all`. Line feeds also match a CRLF file, whose line ends are kept.
+pub fn edit_file(
+    root: &Path,
+    path: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    if old.is_empty() {
+        bail!("old_string must not be empty; use write_file to create a file")
+    }
+    if old == new {
+        bail!("old_string and new_string are the same")
+    }
+    let (name, target) = writable(root, path)?;
+    let file = File::open(&target).context("cannot open file")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_EDIT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("cannot read file")?;
+    if bytes.len() as u64 > MAX_EDIT_BYTES {
+        bail!("file is too large to edit")
+    }
+    let text = String::from_utf8(bytes)
+        .ok()
+        .context("cannot edit a binary or non-UTF-8 file")?;
+    let (mut old, mut new) = (old.to_string(), new.to_string());
+    if text.contains("\r\n") && !text.contains(&old) {
+        old = old.replace("\r\n", "\n").replace('\n', "\r\n");
+        new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    let count = text.matches(&old).count();
+    if count == 0 {
+        bail!("old_string was not found in {name}; read the file and copy the text exactly")
+    }
+    if count > 1 && !replace_all {
+        bail!(
+            "old_string matches {count} places in {name}; add surrounding lines or set replace_all"
+        )
+    }
+    check_cancel(cancel)?;
+    fs::write(&target, text.replace(&old, &new)).context("cannot write file")?;
+    Ok(format!("edited {name} ({count} replaced)"))
+}
+
+/// Create a file, or replace its contents; missing directories are created.
+pub fn write_file(
+    root: &Path,
+    path: &str,
+    content: &str,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let (name, target) = writable(root, path)?;
+    let existed = target.exists();
+    check_cancel(cancel)?;
+    if let Some(directory) = target.parent() {
+        fs::create_dir_all(directory).context("cannot create directory")?;
+    }
+    fs::write(&target, content).context("cannot write file")?;
+    Ok(format!(
+        "{} {name} ({} lines)",
+        if existed { "replaced" } else { "created" },
+        content.lines().count()
+    ))
+}
+
+/// Resolve a path to write, which may not exist yet: (display name, target).
+/// It has to stay inside `root` and outside `.git`, whose hooks and
+/// configuration can run commands.
+fn writable(root: &Path, path: &str) -> Result<(String, PathBuf)> {
+    let root = root
+        .canonicalize()
+        .context("workspace root does not exist or cannot be accessed")?;
+    let mut existing = root.join(path);
+    let mut missing = Vec::new();
+    // A dangling link counts as existing here, and `resolve` then refuses it.
+    while let Err(error) = fs::symlink_metadata(&existing) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error).context("cannot access path");
+        }
+        missing.push(existing.file_name().context("invalid path")?.to_owned());
+        existing.pop();
+    }
+    let mut target = resolve(&root, &existing)?;
+    target.extend(missing.iter().rev());
+    let inside = target.strip_prefix(&root).context("invalid path")?;
+    if inside.components().any(|part| {
+        part.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".git")
+    }) {
+        bail!("files in .git cannot be changed")
+    }
+    if target.exists() && !target.is_file() {
+        bail!("path is not a file")
+    }
+    Ok((relative_path(&root, &target), target))
+}
+
 fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     if cancel.is_cancelled() {
         bail!("cancelled")
@@ -897,6 +1055,103 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn edits_and_writes_stay_exact_and_inside_the_workspace() {
+        let temp = TempDir::new();
+        let outside = TempDir::new();
+        outside.write("secret", "outside");
+        let token = CancellationToken::new();
+        let read = |name: &str| fs::read_to_string(temp.0.join(name)).unwrap();
+        let edit = |path: &str, old: &str, new: &str, all| {
+            edit_file(&temp.0, path, old, new, all, &token).map_err(|e| format!("{e:#}"))
+        };
+        let write = |path: &str| write_file(&temp.0, path, "text\n", &token);
+
+        assert_eq!(
+            write("a/b/new.txt").unwrap(),
+            "created a/b/new.txt (1 lines)"
+        );
+        assert!(write("a/b/new.txt").unwrap().starts_with("replaced"));
+        assert_eq!(read("a/b/new.txt"), "text\n");
+
+        temp.write("f", "one\ntwo\none\n");
+        assert!(
+            edit("f", "one", "1", false)
+                .unwrap_err()
+                .contains("2 places")
+        );
+        assert!(
+            edit("f", "three", "3", false)
+                .unwrap_err()
+                .contains("not found")
+        );
+        assert!(edit("f", "", "3", false).is_err() && edit("f", "one", "one", false).is_err());
+        edit("f", "two\n", "", false).unwrap();
+        edit("f", "one", "1", true).unwrap();
+        assert_eq!(read("f"), "1\n1\n");
+        temp.write("crlf", "a\r\nb\r\nc\r\n");
+        edit("crlf", "a\nb", "x\ny\nz", false).unwrap();
+        assert_eq!(read("crlf"), "x\r\ny\r\nz\r\nc\r\n");
+        temp.write("binary", [0xff, 0x00]);
+        assert!(edit("binary", "a", "b", false).is_err());
+
+        let absolute = outside.0.join("new");
+        for path in [
+            "../new",
+            "missing/../../new",
+            ".git/hooks/pre-commit",
+            "a/.GIT/config",
+            "a",
+            "f/child",
+            absolute.to_str().unwrap(),
+        ] {
+            assert!(write(path).is_err(), "{path}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside.0, temp.0.join("link")).unwrap();
+            symlink(&absolute, temp.0.join("dangling")).unwrap();
+            for path in ["link/new", "link/secret", "dangling"] {
+                assert!(write(path).is_err(), "{path}");
+            }
+            assert!(edit("link/secret", "outside", "x", false).is_err());
+        }
+        assert!(!absolute.exists());
+        token.cancel();
+        assert!(write_file(&temp.0, "late", "", &token).is_err());
+        assert!(!temp.0.join("late").exists());
+    }
+
+    #[test]
+    fn project_instructions_are_collected_from_the_repository_root() {
+        let temp = TempDir::new();
+        temp.write("AGENTS.md", "outside the repository");
+        temp.write("repo/.git/HEAD", "");
+        temp.write("repo/AGENTS.md", "top rules");
+        temp.write("repo/CLAUDE.md", "not used");
+        temp.write("repo/sub/CLAUDE.md", "x".repeat(MAX_INSTRUCTIONS_BYTES));
+        let workspace = Workspace {
+            root: temp.0.join("repo/sub"),
+            justfile: None,
+            just_bin: "just".into(),
+        };
+        let found = workspace.instructions();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], ("AGENTS.md".into(), "top rules".into()));
+        assert_eq!(found[1].0, "sub/CLAUDE.md");
+        assert!(found[1].1.ends_with("read_file for the rest]"));
+        assert!(workspace.prompt_section().contains("top rules"));
+        #[cfg(unix)]
+        {
+            fs::remove_file(temp.0.join("repo/AGENTS.md")).unwrap();
+            fs::remove_file(temp.0.join("repo/CLAUDE.md")).unwrap();
+            std::os::unix::fs::symlink(temp.0.join("AGENTS.md"), temp.0.join("repo/AGENTS.md"))
+                .unwrap();
+            assert_eq!(workspace.instructions().len(), 1);
         }
     }
 

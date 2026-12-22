@@ -24,6 +24,18 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
+/// No HTTP response arrived, so nothing was answered yet.
+#[derive(Debug)]
+pub struct ConnectError(String);
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
 pub fn is_tools_unsupported(err: &anyhow::Error) -> bool {
     err.downcast_ref::<HttpError>()
         .is_some_and(|e| e.status == 400 && e.body.contains("tools_unsupported"))
@@ -162,7 +174,7 @@ impl LlmClient {
 
         let resp = tokio::select! {
             _ = cancel.cancelled() => bail!("cancelled"),
-            r = req.send() => r.map_err(|e| anyhow!("request failed: {}", e.without_url()))?,
+            r = req.send() => r.map_err(|e| ConnectError(e.without_url().to_string()))?,
         };
 
         let status = resp.status();

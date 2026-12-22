@@ -38,6 +38,16 @@ pub enum Invocation {
         offset: Option<usize>,
         limit: Option<usize>,
     },
+    EditFile {
+        path: String,
+        old: String,
+        new: String,
+        replace_all: bool,
+    },
+    WriteFile {
+        path: String,
+        content: String,
+    },
     Shell {
         command: String,
         background: bool,
@@ -46,11 +56,16 @@ pub enum Invocation {
     ProcessOutput {
         id: u32,
         tail_bytes: Option<usize>,
+        /// Wait this long for the process to end before answering.
+        wait_secs: Option<usize>,
     },
     ProcessStop {
         id: u32,
     },
 }
+
+/// Longest wait of one `process_output` call.
+const MAX_WAIT_SECS: usize = 600;
 
 pub fn specs(mistl_ready: bool, workspace: &Workspace) -> Vec<ToolSpec> {
     let mut tools = if mistl_ready {
@@ -104,6 +119,18 @@ pub fn specs(mistl_ready: bool, workspace: &Workspace) -> Vec<ToolSpec> {
         json!(["path"]),
     );
     add(
+        "edit_file",
+        "Replace an exact piece of text in a workspace file. old_string must match the file, without read_file's line numbers, and be unique unless replace_all is set. Requires approval.",
+        json!({"path": string, "old_string": string, "new_string": string, "replace_all": boolean}),
+        json!(["path", "old_string", "new_string"]),
+    );
+    add(
+        "write_file",
+        "Create a workspace file, or replace all of its contents. Missing directories are created. Requires approval.",
+        json!({"path": string, "content": string}),
+        json!(["path", "content"]),
+    );
+    add(
         "shell",
         "Run a shell command in the workspace. Requires approval. Use background for long-lived apps.",
         json!({"command": string, "background": boolean}),
@@ -117,8 +144,8 @@ pub fn specs(mistl_ready: bool, workspace: &Workspace) -> Vec<ToolSpec> {
     );
     add(
         "process_output",
-        "Inspect a background process status and recent output (default tail: 4096 bytes).",
-        json!({"id": integer, "tail_bytes": {"type": "integer", "minimum": 0}}),
+        "Inspect a background process status and recent output (default tail: 4096 bytes). Set wait_secs (up to 600) to wait for it to end instead of polling.",
+        json!({"id": integer, "tail_bytes": {"type": "integer", "minimum": 0}, "wait_secs": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECS}}),
         json!(["id"]),
     );
     add(
@@ -193,6 +220,22 @@ pub fn parse_call(name: &str, arguments: &str) -> Result<Invocation> {
                 limit: optional_int(&value, "limit")?,
             }
         }
+        "edit_file" => {
+            let text = |key| -> Result<String> {
+                optional_string(&value, key)?.ok_or_else(|| anyhow!("{key} is required"))
+            };
+            Invocation::EditFile {
+                path: required("path")?,
+                old: text("old_string")?,
+                new: text("new_string")?,
+                replace_all: flag(&value, "replace_all")?,
+            }
+        }
+        "write_file" => Invocation::WriteFile {
+            path: required("path")?,
+            content: optional_string(&value, "content")?
+                .ok_or_else(|| anyhow!("content is required"))?,
+        },
         "shell" => Invocation::Shell {
             command: required("command")?,
             background: flag(&value, "background")?,
@@ -201,6 +244,7 @@ pub fn parse_call(name: &str, arguments: &str) -> Result<Invocation> {
         "process_output" => Invocation::ProcessOutput {
             id: id()?,
             tail_bytes: optional_int(&value, "tail_bytes")?,
+            wait_secs: optional_int(&value, "wait_secs")?.map(|n| n.min(MAX_WAIT_SECS)),
         },
         "process_stop" => Invocation::ProcessStop { id: id()? },
         "invalid_tool" => bail!("{}", required("error")?),
@@ -267,9 +311,11 @@ pub fn classify(inv: &Invocation, workspace: &Workspace) -> Safety {
         {
             Safety::Blocked(unknown_recipe(workspace, recipe))
         }
-        Invocation::Just { .. } | Invocation::Shell { .. } | Invocation::ProcessStop { .. } => {
-            Safety::Mutating
-        }
+        Invocation::Just { .. }
+        | Invocation::EditFile { .. }
+        | Invocation::WriteFile { .. }
+        | Invocation::Shell { .. }
+        | Invocation::ProcessStop { .. } => Safety::Mutating,
         _ => Safety::ReadOnly,
     }
 }
@@ -286,13 +332,66 @@ fn unknown_recipe(workspace: &Workspace, recipe: &str) -> String {
     )
 }
 
-pub fn approval_reason(inv: &Invocation) -> &'static str {
+/// What an approval is about; file changes show what would be written.
+pub fn approval_reason(inv: &Invocation, workspace: &Workspace) -> String {
     match inv {
+        Invocation::EditFile {
+            old,
+            new,
+            replace_all,
+            ..
+        } => {
+            return format!(
+                "edits a file{}\n{}\n{}",
+                if *replace_all { " (every match)" } else { "" },
+                preview('-', old),
+                preview('+', new)
+            );
+        }
+        Invocation::WriteFile { path, content } => {
+            let exists = workspace.root.join(path).exists();
+            return format!(
+                "{}\n{}",
+                if exists {
+                    "replaces the whole contents of an existing file"
+                } else {
+                    "creates a file"
+                },
+                preview('+', content)
+            );
+        }
         Invocation::Just { .. } => "runs a justfile recipe",
         Invocation::Shell { .. } => "runs a shell command",
         Invocation::ProcessStop { .. } => "stops a background process",
         _ => "changes state",
     }
+    .into()
+}
+
+/// The first lines of a change, short enough for the approval dialog.
+fn preview(mark: char, text: &str) -> String {
+    const LINES: usize = 6;
+    const CHARS: usize = 120;
+    let count = text.lines().count();
+    let mut lines: Vec<String> = text
+        .lines()
+        .take(LINES)
+        .map(|line| {
+            let mut shown: String = line
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(CHARS)
+                .collect();
+            if line.chars().count() > CHARS {
+                shown.push('…');
+            }
+            format!("{mark} {shown}")
+        })
+        .collect();
+    if count > LINES {
+        lines.push(format!("{mark} … {} more lines", count - LINES));
+    }
+    lines.join("\n")
 }
 
 fn quote(word: &str) -> String {
@@ -334,12 +433,19 @@ pub fn title(inv: &Invocation) -> String {
                 start.saturating_add(limit.unwrap_or(400)).saturating_sub(1)
             )
         }
+        Invocation::EditFile { path, .. } => format!("edit_file {path}"),
+        Invocation::WriteFile { path, content } => {
+            format!("write_file {path} ({} lines)", content.lines().count())
+        }
         Invocation::Shell {
             command,
             background,
         } => format!("$ {command}{}", if *background { " &" } else { "" }),
         Invocation::ProcessList => "process_list".into(),
-        Invocation::ProcessOutput { id, .. } => format!("process_output {id}"),
+        Invocation::ProcessOutput { id, wait_secs, .. } => match wait_secs {
+            Some(secs) if *secs > 0 => format!("process_output {id} (wait up to {secs}s)"),
+            _ => format!("process_output {id}"),
+        },
         Invocation::ProcessStop { id } => format!("process_stop {id}"),
     }
 }
@@ -420,6 +526,18 @@ pub fn prompt_render(inv: &Invocation) -> (&'static str, String) {
             "read_file",
             json!({"path": path, "offset": offset, "limit": limit}),
         ),
+        Invocation::EditFile {
+            path,
+            old,
+            new,
+            replace_all,
+        } => (
+            "edit_file",
+            json!({"path": path, "old_string": old, "new_string": new, "replace_all": replace_all}),
+        ),
+        Invocation::WriteFile { path, content } => {
+            ("write_file", json!({"path": path, "content": content}))
+        }
         Invocation::Shell {
             command,
             background,
@@ -428,9 +546,13 @@ pub fn prompt_render(inv: &Invocation) -> (&'static str, String) {
             json!({"command": command, "background": background}),
         ),
         Invocation::ProcessList => ("process_list", json!({})),
-        Invocation::ProcessOutput { id, tail_bytes } => (
+        Invocation::ProcessOutput {
+            id,
+            tail_bytes,
+            wait_secs,
+        } => (
             "process_output",
-            json!({"id": id, "tail_bytes": tail_bytes}),
+            json!({"id": id, "tail_bytes": tail_bytes, "wait_secs": wait_secs}),
         ),
         Invocation::ProcessStop { id } => ("process_stop", json!({"id": id})),
     };
@@ -511,7 +633,20 @@ impl Toolbox {
                 ok: true,
                 text: self.processes.list(),
             },
-            Invocation::ProcessOutput { id, tail_bytes } => {
+            Invocation::ProcessOutput {
+                id,
+                tail_bytes,
+                wait_secs,
+            } => {
+                let limit = Duration::from_secs(wait_secs.unwrap_or(0) as u64);
+                tokio::select! {
+                    _ = token.cancelled() => return failure("cancelled"),
+                    waited = self.processes.wait(*id, limit) => {
+                        if let Err(e) = waited {
+                            return failure(format!("{e:#}"));
+                        }
+                    }
+                }
                 output(self.processes.output(*id, *tail_bytes))
             }
             Invocation::ProcessStop { id } => output(self.processes.stop(*id).await),
@@ -545,6 +680,15 @@ impl Toolbox {
                         offset,
                         limit,
                     } => workspace::read_file(&root, &path, offset, limit, &cancel),
+                    Invocation::EditFile {
+                        path,
+                        old,
+                        new,
+                        replace_all,
+                    } => workspace::edit_file(&root, &path, &old, &new, replace_all, &cancel),
+                    Invocation::WriteFile { path, content } => {
+                        workspace::write_file(&root, &path, &content, &cancel)
+                    }
                     _ => unreachable!("only file tools dispatched here"),
                 });
                 tokio::select! {
@@ -642,6 +786,8 @@ mod tests {
                 "find_files",
                 "grep",
                 "read_file",
+                "edit_file",
+                "write_file",
                 "shell",
                 "process_list",
                 "process_output",
@@ -656,7 +802,7 @@ mod tests {
         ws.justfile.as_mut().unwrap().recipes.retain(|r| r.private);
         assert!(!names(false, &ws).contains(&"just"));
         ws.justfile = None;
-        assert_eq!(names(false, &ws).len(), 8);
+        assert_eq!(names(false, &ws).len(), 10);
     }
 
     #[test]
@@ -693,7 +839,8 @@ mod tests {
             parse_call("process_output", r#"{"id":"3","tail_bytes":"0"}"#).unwrap(),
             Invocation::ProcessOutput {
                 id: 3,
-                tail_bytes: Some(0)
+                tail_bytes: Some(0),
+                wait_secs: None
             }
         );
         assert_eq!(
@@ -725,6 +872,8 @@ mod tests {
             ("process_stop", r#"{"id":0}"#),
             ("process_stop", r#"{"id":4294967296}"#),
             ("process_output", r#"{"id":"NaN"}"#),
+            ("edit_file", r#"{"path":"x","old_string":"a"}"#),
+            ("write_file", r#"{"path":"x"}"#),
             ("unknown", "{}"),
         ] {
             assert!(parse_call(name, args).is_err(), "{name}: {args}");
@@ -751,6 +900,16 @@ mod tests {
             ("process_list", "{}", Safety::ReadOnly),
             ("process_output", r#"{"id":1}"#, Safety::ReadOnly),
             ("process_stop", r#"{"id":1}"#, Safety::Mutating),
+            (
+                "edit_file",
+                r#"{"path":"a","old_string":"x","new_string":""}"#,
+                Safety::Mutating,
+            ),
+            (
+                "write_file",
+                r#"{"path":"a","content":""}"#,
+                Safety::Mutating,
+            ),
         ] {
             assert_eq!(
                 classify(&parse_call(name, args).unwrap(), &ws),
@@ -768,8 +927,18 @@ mod tests {
             ("shell", r#"{"command":"echo hi"}"#, "runs a shell command"),
             ("process_stop", r#"{"id":1}"#, "stops a background process"),
         ] {
-            assert_eq!(approval_reason(&parse_call(name, args).unwrap()), reason);
+            assert_eq!(
+                approval_reason(&parse_call(name, args).unwrap(), &ws),
+                reason
+            );
         }
+        let edit =
+            json!({"path": "a", "old_string": "old", "new_string": "1\n2\n3\n4\n5\n6\n7\n8\u{1b}"});
+        let reason = approval_reason(&parse_call("edit_file", &edit.to_string()).unwrap(), &ws);
+        assert_eq!(
+            reason,
+            "edits a file\n- old\n+ 1\n+ 2\n+ 3\n+ 4\n+ 5\n+ 6\n+ … 2 more lines"
+        );
     }
 
     #[test]
@@ -818,6 +987,21 @@ mod tests {
                 "process_output",
                 r#"{"id":2,"tail_bytes":8192}"#,
                 "process_output 2",
+            ),
+            (
+                "process_output",
+                r#"{"id":2,"wait_secs":9999}"#,
+                "process_output 2 (wait up to 600s)",
+            ),
+            (
+                "edit_file",
+                r#"{"path":"a.md","old_string":"```\n  x","new_string":"\n```tool\n","replace_all":true}"#,
+                "edit_file a.md",
+            ),
+            (
+                "write_file",
+                r#"{"path":"a.md","content":"one\n```\ntwo\n"}"#,
+                "write_file a.md (3 lines)",
             ),
             ("process_stop", r#"{"id":2}"#, "process_stop 2"),
             (

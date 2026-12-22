@@ -29,5 +29,6 @@ providers = []
 # mistl_timeout_secs = 60
 # just_bin = "just" # name on PATH or full path
 # command_timeout_secs = 600 # foreground recipes / shell commands
-# max_steps = 12 # model round-trips per message
+# max_steps = 50 # stop a turn after this many model calls; omitted or 0 means no limit
+# context_window = 128000 # model's context size in tokens; older messages are summarized before it fills up
 # auto_approve = false # allow state-changing commands without asking

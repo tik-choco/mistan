@@ -1,6 +1,7 @@
 //! Agent loop: model/tool round-trips and direct workspace shell commands.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,10 +17,12 @@ use crate::process;
 use crate::prompt;
 use crate::tools::{self, Toolbox};
 use crate::types::{
-    AgentEvent, Approval, Message, MistlOp, Role, Safety, ToolCall, ToolMode, ToolOutput,
+    AgentEvent, Approval, Message, MistlOp, Role, Safety, ToolCall, ToolMode, ToolOutput, ToolSpec,
     UserCommand,
 };
 use crate::workspace::Workspace;
+
+mod compact;
 
 pub struct AgentHandle {
     pub commands: mpsc::UnboundedSender<UserCommand>,
@@ -42,6 +45,9 @@ struct Agent {
     pending_shell: PendingShell,
     shell_sequence: u64,
     messages: Vec<Message>,
+    /// What the user asked for in this conversation, kept next to summaries.
+    user_requests: Vec<String>,
+    context: compact::Context,
     mode: ToolMode,
     catalog: String,
     auto_approve: bool,
@@ -64,6 +70,18 @@ struct CachedModels {
 
 const NO_MISTL_HINT: &str = "mistl was not found. Run /mistl install (or `mistan --install-mistl`) \
 to download it, or point mistan at it with --mistl / mistl_bin.";
+
+/// Why a turn ended early.
+#[derive(Debug)]
+enum TurnError {
+    RoundLimit(usize),
+    RepeatedTools,
+    /// Cancelled, or the model could not answer.
+    Failed(anyhow::Error),
+}
+
+/// Latest requests remembered for summaries.
+const MAX_REMEMBERED_REQUESTS: usize = 32;
 
 #[derive(Default)]
 struct PendingShell(Vec<String>);
@@ -172,6 +190,15 @@ pub fn spawn(cfg: Config, workspace: Workspace) -> Result<AgentHandle> {
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let cancel = Arc::new(Mutex::new(CancellationToken::new()));
 
+    let instructions = workspace.instructions();
+    if !instructions.is_empty() {
+        let names: Vec<_> = instructions.into_iter().map(|(name, _)| name).collect();
+        let _ = ev_tx.send(AgentEvent::Info(format!(
+            "project instructions: {}",
+            names.join(", ")
+        )));
+    }
+
     let mut agent = Agent {
         llm: LlmClient::new(&cfg)?,
         workspace_prompt: workspace.prompt_section(),
@@ -179,6 +206,8 @@ pub fn spawn(cfg: Config, workspace: Workspace) -> Result<AgentHandle> {
         pending_shell: PendingShell::default(),
         shell_sequence: 1,
         messages: Vec::new(),
+        user_requests: Vec::new(),
+        context: compact::Context::new(cfg.context_window),
         mode: cfg.tool_mode,
         catalog: String::new(),
         auto_approve: cfg.auto_approve,
@@ -200,9 +229,14 @@ pub fn spawn(cfg: Config, workspace: Workspace) -> Result<AgentHandle> {
                     let _ = agent.tx.send(AgentEvent::TurnDone);
                 }
                 UserCommand::Clear => agent.clear(),
+                UserCommand::Compact(focus) => {
+                    agent.compact_now(&focus, &token).await;
+                    agent.send(AgentEvent::TurnDone);
+                }
                 UserCommand::SetModel(m) => {
                     agent.cfg.set_model(m.clone());
                     agent.llm.set_model(m.clone());
+                    agent.context.reset();
                     agent.send(AgentEvent::Info(format!("model: {m}")));
                 }
                 UserCommand::SetEffort(e) => {
@@ -262,6 +296,7 @@ impl Agent {
 
     fn clear(&mut self) {
         self.messages.truncate(1);
+        self.user_requests.clear();
         self.pending_shell.clear();
     }
 
@@ -370,6 +405,8 @@ impl Agent {
         self.llm = llm;
         self.cfg = cfg;
         self.messages.clear();
+        self.user_requests.clear();
+        self.context.reset();
         self.pending_shell.clear();
         self.endpoint_ready = false;
         self.mistl_ready = false;
@@ -516,6 +553,7 @@ impl Agent {
         if !self.mistl_ready {
             // Rebuild the system prompt and catalog on the next message.
             self.messages.clear();
+            self.user_requests.clear();
             self.endpoint_ready = false;
         }
         self.send(AgentEvent::MistlAvailable(true));
@@ -540,22 +578,48 @@ impl Agent {
         true
     }
 
+    fn specs(&self) -> Vec<ToolSpec> {
+        if self.mode == ToolMode::Native {
+            tools::specs(self.mistl_ready, &self.toolbox.workspace)
+        } else {
+            Vec::new()
+        }
+    }
+
     async fn turn(&mut self, text: String, token: &CancellationToken) {
-        if self.messages.is_empty() {
-            if let Err(e) = self.ensure_endpoint(token).await {
-                self.report(e);
-                return;
+        match self.run_turn(text, token).await {
+            Ok(_) => {}
+            Err(TurnError::RoundLimit(limit)) => self.send(AgentEvent::Info(format!(
+                "step limit reached ({limit} model calls); send another message to continue"
+            ))),
+            Err(TurnError::RepeatedTools) => self.send(AgentEvent::Info(
+                "stopped: the agent kept repeating calls that returned the same results; send another message to continue".into(),
+            )),
+            Err(TurnError::Failed(_)) if token.is_cancelled() => {
+                self.send(AgentEvent::Info("cancelled".into()))
             }
+            Err(TurnError::Failed(e)) => self.report(e),
+        }
+    }
+
+    /// Work on one user message until the model answers without calling tools.
+    async fn run_turn(
+        &mut self,
+        text: String,
+        token: &CancellationToken,
+    ) -> std::result::Result<String, TurnError> {
+        let cancelled = || TurnError::Failed(anyhow::anyhow!("cancelled"));
+        if self.messages.is_empty() {
+            self.ensure_endpoint(token)
+                .await
+                .map_err(TurnError::Failed)?;
             self.mistl_ready = self.toolbox.mistl.is_available();
             if self.mistl_ready {
                 if self.cfg.backend == Backend::Custom {
                     self.start_daemon(token).await;
                 }
                 let catalog = tokio::select! {
-                    _ = token.cancelled() => {
-                        self.send(AgentEvent::Info("cancelled".into()));
-                        return;
-                    }
+                    _ = token.cancelled() => return Err(cancelled()),
                     c = self.toolbox.mistl.catalog() => c,
                 };
                 self.catalog = catalog;
@@ -567,39 +631,50 @@ impl Agent {
             let sys = self.system_prompt();
             self.messages.push(Message::system(sys));
         }
+        self.user_requests.push(text.clone());
+        if self.user_requests.len() > MAX_REMEMBERED_REQUESTS {
+            self.user_requests.remove(0);
+        }
         let text = self.pending_shell.prepend(text);
         self.messages.push(Message::user(text));
 
-        for _ in 0..self.cfg.max_steps {
+        let mut repeats = RepeatGuard::default();
+        let mut steps = 0usize;
+        loop {
+            if let Some(limit) = self.cfg.max_steps.filter(|limit| steps >= *limit) {
+                return Err(TurnError::RoundLimit(limit));
+            }
+            steps += 1;
+            let mut retry = compact::Retry::default();
             let turn = loop {
-                let specs = if self.mode == ToolMode::Native {
-                    tools::specs(self.mistl_ready, &self.toolbox.workspace)
-                } else {
-                    Vec::new()
-                };
+                let specs = self.specs();
+                self.compact_if_needed(&specs, token)
+                    .await
+                    .map_err(TurnError::Failed)?;
+                self.send_context(&specs);
                 let tx = self.tx.clone();
+                let mut streamed = false;
                 let res = self
                     .llm
                     .complete(
                         &self.messages,
                         &specs,
                         &mut |d| {
+                            streamed = true;
                             let _ = tx.send(AgentEvent::TextDelta(d.to_string()));
                         },
                         token,
                     )
                     .await;
+                self.context.streamed = streamed;
                 match res {
                     Ok(t) => break t,
                     Err(e) if !token.is_cancelled() && self.fallback_to_prompt(&e) => continue,
-                    Err(e) => {
-                        if token.is_cancelled() || e.to_string() == "cancelled" {
-                            self.send(AgentEvent::Info("cancelled".into()));
-                        } else {
-                            self.send(AgentEvent::Error(format!("{e:#}")));
-                        }
-                        return;
-                    }
+                    Err(e) => match self.recover(&e, &specs, &mut retry, token).await {
+                        Ok(true) => continue,
+                        Ok(false) => return Err(TurnError::Failed(e)),
+                        Err(e) => return Err(TurnError::Failed(e)),
+                    },
                 };
             };
             self.send(AgentEvent::AssistantDone);
@@ -618,13 +693,21 @@ impl Agent {
                 prompt::parse_prompt_calls(&turn.content)
             };
             if calls.is_empty() {
-                return;
+                return Ok(turn.content);
             }
 
             // (call id, title, output); stops early if the turn is cancelled.
             let mut results: Vec<(String, String, ToolOutput)> = Vec::new();
+            let mut stuck = false;
             for call in &calls {
-                let (title, out) = self.run_call(call, token).await;
+                let (title, mut out) = self.run_call(call, token).await;
+                match repeats.check(call, &out.text) {
+                    Repeat::New => {}
+                    Repeat::Warn(n) => out.text.push_str(&format!(
+                        "\n[agent: the same calls returned the same results {n} times in a row. Do not repeat them in this turn: to wait for a background process use process_output with wait_secs; otherwise try something else or report the current state to the user.]"
+                    )),
+                    Repeat::Stop => stuck = true,
+                }
                 results.push((call.id.clone(), title, out));
                 if token.is_cancelled() {
                     break;
@@ -652,14 +735,12 @@ impl Agent {
             }
 
             if token.is_cancelled() {
-                self.send(AgentEvent::Info("cancelled".into()));
-                return;
+                return Err(cancelled());
+            }
+            if stuck {
+                return Err(TurnError::RepeatedTools);
             }
         }
-        self.send(AgentEvent::Info(format!(
-            "step limit reached ({} model calls); send another message to continue",
-            self.cfg.max_steps
-        )));
     }
 
     async fn run_call(
@@ -689,7 +770,7 @@ impl Agent {
                     let (reply, rx) = oneshot::channel();
                     self.send(AgentEvent::ApprovalRequest {
                         title: title.clone(),
-                        reason: tools::approval_reason(&inv).into(),
+                        reason: tools::approval_reason(&inv, &self.toolbox.workspace),
                         reply,
                     });
                     let answer = tokio::select! {
@@ -733,6 +814,54 @@ impl Agent {
     }
 }
 
+/// Repeated tool results within one turn: the same call with the same output,
+/// or a short cycle of them, e.g. a model polling a job status in a tight
+/// loop. With no step limit, this is what ends a turn that is going nowhere.
+#[derive(Default)]
+struct RepeatGuard {
+    /// Hashes of the latest calls and their results, newest last.
+    recent: VecDeque<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Repeat {
+    New,
+    /// The n-th identical round in a row: tell the model to stop.
+    Warn(usize),
+    /// Still repeating after the warning: end the turn.
+    Stop,
+}
+
+impl RepeatGuard {
+    const WARN_AT: usize = 3;
+    const STOP_AT: usize = 6;
+
+    /// Longest cycle of different calls that is recognized.
+    const MAX_CYCLE: usize = 4;
+
+    fn check(&mut self, call: &ToolCall, output: &str) -> Repeat {
+        let mut hasher = DefaultHasher::new();
+        (&call.function.name, &call.function.arguments, output).hash(&mut hasher);
+        self.recent.push_back(hasher.finish());
+        if self.recent.len() > Self::MAX_CYCLE * Self::STOP_AT {
+            self.recent.pop_front();
+        }
+        let count = (1..=Self::MAX_CYCLE)
+            .map(|cycle| {
+                let newest = self.recent.iter().rev();
+                let earlier = self.recent.iter().rev().skip(cycle);
+                1 + newest.zip(earlier).take_while(|(a, b)| a == b).count() / cycle
+            })
+            .max()
+            .unwrap_or(1);
+        match count {
+            n if n >= Self::STOP_AT => Repeat::Stop,
+            n if n >= Self::WARN_AT => Repeat::Warn(n),
+            _ => Repeat::New,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,6 +883,66 @@ mod tests {
                 name: name.into(),
                 arguments: arguments.into(),
             },
+        }
+    }
+
+    pub(super) fn test_agent() -> (Agent, mpsc::UnboundedReceiver<AgentEvent>) {
+        let cfg = Config {
+            backend: Backend::Custom,
+            ..Config::default()
+        };
+        let (tx, events) = mpsc::unbounded_channel();
+        let agent = Agent {
+            llm: LlmClient::new(&cfg).unwrap(),
+            workspace_prompt: String::new(),
+            toolbox: Toolbox::new(&cfg, workspace()),
+            pending_shell: PendingShell::default(),
+            shell_sequence: 1,
+            user_requests: Vec::new(),
+            context: compact::Context::new(cfg.context_window),
+            model_catalog: HashMap::new(),
+            mode: cfg.tool_mode,
+            catalog: String::new(),
+            messages: Vec::new(),
+            auto_approve: false,
+            endpoint_ready: true,
+            mistl_ready: false,
+            tx,
+            cfg,
+        };
+        (agent, events)
+    }
+
+    #[test]
+    fn repeat_guard_warns_stops_and_recognizes_cycles_but_not_progress() {
+        let check = |guard: &mut RepeatGuard, name: &str, output: &str| {
+            guard.check(&call("id", name, "{}"), output)
+        };
+        let mut guard = RepeatGuard::default();
+        for expected in [
+            Repeat::New,
+            Repeat::New,
+            Repeat::Warn(3),
+            Repeat::Warn(4),
+            Repeat::Warn(5),
+            Repeat::Stop,
+        ] {
+            assert_eq!(check(&mut guard, "status", "same"), expected);
+        }
+        assert_eq!(check(&mut guard, "status", "changed"), Repeat::New);
+
+        let mut guard = RepeatGuard::default();
+        let last = (0..12)
+            .map(|i| check(&mut guard, ["build", "status"][i % 2], "same"))
+            .last();
+        assert_eq!(last, Some(Repeat::Stop));
+
+        // Different edits between identical test runs are not a loop.
+        let mut guard = RepeatGuard::default();
+        for i in 0..100 {
+            let edit = call("id", "edit_file", &i.to_string());
+            assert_eq!(guard.check(&edit, "edited"), Repeat::New);
+            assert_eq!(check(&mut guard, "test", "failed"), Repeat::New);
         }
     }
 
@@ -912,6 +1101,8 @@ mod tests {
             toolbox: Toolbox::new(&cfg, workspace()),
             pending_shell: PendingShell::default(),
             shell_sequence: 1,
+            user_requests: Vec::new(),
+            context: compact::Context::new(config::DEFAULT_CONTEXT_WINDOW),
             model_catalog: HashMap::new(),
             mode: cfg.tool_mode,
             catalog: "CATALOG".into(),
@@ -1049,6 +1240,8 @@ mod tests {
             workspace_prompt: "WORKSPACE".into(),
             pending_shell: PendingShell::default(),
             shell_sequence: 1,
+            user_requests: Vec::new(),
+            context: compact::Context::new(config::DEFAULT_CONTEXT_WINDOW),
             model_catalog: HashMap::new(),
             messages: vec![Message::system("system"), Message::user("old")],
             mode: cfg.tool_mode,
@@ -1099,6 +1292,8 @@ mod tests {
             workspace_prompt: "WORKSPACE".into(),
             pending_shell: PendingShell::default(),
             shell_sequence: 1,
+            user_requests: Vec::new(),
+            context: compact::Context::new(config::DEFAULT_CONTEXT_WINDOW),
             model_catalog: HashMap::new(),
             messages: Vec::new(),
             mode: cfg.tool_mode,
@@ -1181,6 +1376,8 @@ mod tests {
             toolbox: Toolbox::new(&cfg, workspace()),
             pending_shell: PendingShell::default(),
             shell_sequence: 1,
+            user_requests: Vec::new(),
+            context: compact::Context::new(config::DEFAULT_CONTEXT_WINDOW),
             model_catalog: HashMap::new(),
             messages: Vec::new(),
             mode: cfg.tool_mode,

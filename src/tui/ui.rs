@@ -264,8 +264,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         };
         spans.push(Span::styled(status, dim()));
     }
+    spans.push(Span::raw(format!(" {model} ")));
+    if let Some((used, window)) = app.context {
+        let percent = used * 100 / window.max(1);
+        spans.push(Span::styled(format!("context:{percent}% "), dim()));
+    }
     spans.extend([
-        Span::raw(format!(" {model} ")),
         Span::styled(format!("{} ", app.base_url), dim()),
         Span::styled(format!("tools:{mode} "), dim()),
     ]);
@@ -781,7 +785,16 @@ mod tests {
             .buffer
             .content
             .iter()
-            .map(|c| c.symbol())
+            .scan(0, |covered, cell| {
+                // A wide character also owns the next cell, which stays blank.
+                let hidden = *covered > 0;
+                *covered = if hidden {
+                    *covered - 1
+                } else {
+                    str_width(cell.symbol()).saturating_sub(1)
+                };
+                Some(if hidden { "" } else { cell.symbol() })
+            })
             .collect::<String>();
         let input_cursor =
             terminal.get_cursor_position().unwrap() != ratatui::layout::Position::ORIGIN;
@@ -796,7 +809,7 @@ mod tests {
         assert!(text.contains("/help"));
         assert!(text.contains("show keys and commands"));
         assert!(
-            text.contains("1/19"),
+            text.contains("1/20"),
             "scroll position when the list overflows"
         );
         assert!(text.contains("Tab complete"));
@@ -911,7 +924,9 @@ mod tests {
         info.mistl_found = false;
         let mut app = App::new(&info);
         let (text, cursor) = render(&mut app, 120, 30);
-        assert!(text.contains("effort:high"));
+        assert!(text.contains("effort:high") && !text.contains("context:"));
+        app.context = Some((32_000, 128_000));
+        assert!(render(&mut app, 120, 30).0.contains("context:25%"));
         assert!(text.contains("mistl:none"));
         assert!(cursor);
         command(&mut app, "/model");
@@ -940,7 +955,7 @@ mod tests {
         assert!(text.contains("API key: •••••••••oken"));
         assert!(!text.contains("example-token"));
         assert!(text.contains("(set by the provider on the AI network)"));
-        assert!(text.contains("Ctrl+S save"));
+        assert!(text.contains(crate::config::text::get("form_keys")));
         assert!(!cursor);
         let (reply, _receive) = oneshot::channel();
         app.on_agent_event(AgentEvent::ApprovalRequest {

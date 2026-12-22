@@ -162,6 +162,11 @@ pub enum AgentEvent {
         reason: String,
         reply: oneshot::Sender<Approval>,
     },
+    /// Estimated context use before a model call, in tokens.
+    Context {
+        used: usize,
+        window: usize,
+    },
     /// Non-fatal notice (e.g. step limit reached).
     Info(String),
     /// The effective tool mode changed for this session.
@@ -194,6 +199,8 @@ pub enum UserCommand {
     Send(String),
     /// Forget the conversation (keeps the system prompt).
     Clear,
+    /// Summarize the conversation so far; the text says what to focus on.
+    Compact(String),
     SetModel(String),
     /// Session-only reasoning effort (`None` = do not send the field).
     SetEffort(Option<String>),

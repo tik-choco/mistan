@@ -16,8 +16,11 @@ CLI commands for you, then summarizes the results.
 - **Project aware**: the directory you start mistan in is its workspace. When it has a
   `justfile`, the model sees its recipes and runs them (`just build`, `just test`, …),
   including long-running ones such as dev servers in the background. It can also list,
-  find, grep and read files in the workspace (e.g. "where does this build to?") and run
-  shell commands. Recipes and shell commands always ask first
+  find, grep, read, edit and create files in the workspace and run shell commands.
+  File changes, recipes and shell commands ask first
+- **No length limit**: one request can take as many steps as it needs, and long
+  conversations continue by summarizing older messages (see [Long conversations](#long-conversations))
+- Follows the project's `AGENTS.md` (or `CLAUDE.md`)
 - `!<command>` runs a shell command yourself (no approval); its output is shared with the
   model on your next message
 - Streaming output (including live command output), Japanese/CJK-aware wrapping, cancel with `Esc`
@@ -70,13 +73,42 @@ a node running `mistl ai provide start`. If none is reachable, check `mistl ai s
 | `just` | Run a justfile recipe (`background: true` for servers/apps) | Yes |
 | `shell` | Run a shell command in the workspace | Yes |
 | `list_dir`, `find_files`, `grep`, `read_file` | Inspect files inside the workspace (including gitignored build output on request) | No |
-| `process_list`, `process_output`, `process_stop` | Inspect or stop background processes started this session | Stop only |
+| `edit_file`, `write_file` | Replace exact text in a file, or create/replace a whole file. The approval shows the start of the change | Yes |
+| `process_list`, `process_output`, `process_stop` | Inspect, wait for, or stop background processes started this session | Stop only |
 
-File tools cannot reach outside the startup directory. Commands get no stdin, so
+File tools cannot reach outside the startup directory, and cannot change files in `.git`. Commands get no stdin, so
 interactive programs should run in the background. Background processes are stopped when
 mistan exits.
 
-Commands:
+### Project instructions
+
+At startup mistan reads `AGENTS.md` from each directory between the Git repository root and
+the startup directory (only the startup directory outside a repository) and gives it to the
+model. `CLAUDE.md` is used where there is no `AGENTS.md`. At most 16 KiB is included.
+
+### Long conversations
+
+A conversation has no length limit, and neither does the number of model calls for one
+message; mistan works until the request is done or you press `Esc`. A turn does stop when
+the model gets the same results from the same calls (or a short cycle of calls) six times
+in a row. Set `max_steps` or `--max-steps N` if you want a limit.
+
+Before the conversation outgrows the context window, mistan asks the model to summarize the
+older messages and continues from the summary, your earlier requests and the most recent
+messages. The screen keeps the whole transcript. The header shows the estimated context use,
+and `/compact [focus]` summarizes at any time.
+
+The window defaults to 128000 tokens; set `context_window` or `--context-window TOKENS` to
+match your model. If the model refuses a request as too long, mistan compacts, assumes a
+smaller window and tries again. Some servers, such as Ollama, silently drop the start of a
+long prompt instead, so the setting matters there. Whatever the window, the conversation is
+also compacted at 200 messages or about 200,000 tokens to stay within the AI network's
+request limits.
+
+Failed connections, rate limits and temporary server errors (429, 500, 502, 503, 504, 529)
+are retried with increasing waits as long as no part of the answer has been shown.
+
+### Commands
 
 Typing `/` opens a completion list of commands (and their arguments, such as effort levels
 and fetched model IDs). Use `Up`/`Down` to select, `Tab` to complete, `Enter` to run, and
@@ -90,6 +122,7 @@ and fetched model IDs). Use `Up`/`Down` to select, `Tab` to complete, `Enter` to
 | `/mistl [install\|start]` | Show where mistl is, install it, or start its daemon |
 | `/just` | List the workspace's justfile recipes |
 | `!<command>` | Run a shell command in the workspace (PowerShell on Windows, `sh` elsewhere); `!` also completes `!just <recipe>`. Esc stops it |
+| `/compact [focus]` | Summarize the conversation to free context; optionally say what to focus on |
 | `/clear`, `/help`, `/quit` | As named |
 
 `reasoning_effort` is sent to OpenAI-compatible APIs. On the mistl AI network the provider
